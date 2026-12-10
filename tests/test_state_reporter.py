@@ -6,6 +6,7 @@ import asyncio
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import aiohttp
 import pytest
 
 from ha_fleet_agent import state_reporter as state_reporter_module
@@ -1320,3 +1321,215 @@ def test_read_virtualization_erkennt_hypervisor_cpu_flag(monkeypatch, tmp_path):
     )
 
     assert _REAL_READ_VIRTUALIZATION() == "unidentified hypervisor"
+
+
+# --------------------------------------------------------- os_board (#306)
+
+
+def _reporter_mit_hassio(hassio_fns: dict[str, Any]) -> StateReporter:
+    """Reporter, dessen hassio-Helfer aus `hassio_fns` kommen (fehlende → None)."""
+    reporter = StateReporter(
+        FakeHass(), "e1", FakeSession(), "https://api.ha-fleet-manager.com", "key"
+    )
+    reporter._resolve_hassio_fn = lambda name: hassio_fns.get(name)  # type: ignore[method-assign]
+    return reporter
+
+
+@pytest.mark.asyncio
+async def test_os_board_kommt_aus_get_os_info():
+    """Mit Supervisor liefert get_os_info das Board — kein eigener HTTP-Request."""
+    reporter = _reporter_mit_hassio(
+        {
+            "is_hassio": lambda _hass: True,
+            "get_os_info": lambda _hass: {"board": "generic-x86-64", "version": "18.4"},
+        }
+    )
+
+    async def _kein_http(self):
+        raise AssertionError("Fallback darf nicht laufen, wenn get_os_info ein Board liefert")
+
+    with patch.object(StateReporter, "_fetch_os_info_via_supervisor_api", _kein_http):
+        assert await reporter._fetch_os_board() == "generic-x86-64"
+
+
+@pytest.mark.asyncio
+async def test_os_board_ohne_supervisor_ist_none():
+    """Ohne HAOS (is_hassio=False) bleibt das Board leer."""
+    reporter = _reporter_mit_hassio(
+        {
+            "is_hassio": lambda _hass: False,
+            # Würde ein Board liefern — darf ohne Supervisor nicht gefragt werden.
+            "get_os_info": lambda _hass: {"board": "ova"},
+        }
+    )
+    assert await reporter._fetch_os_board() is None
+
+
+@pytest.mark.asyncio
+async def test_os_board_antwort_ohne_board_fragt_nicht_direkt_nach():
+    """Supervised ohne HAOS: Der Helfer antwortet ohne Board, ein zweiter Aufruf brächte nichts."""
+    reporter = _reporter_mit_hassio(
+        {"is_hassio": lambda _hass: True, "get_os_info": lambda _hass: {"board": None}}
+    )
+
+    async def _kein_http(self):
+        raise AssertionError("Fallback darf bei einer gültigen Antwort ohne Board nicht laufen")
+
+    with patch.object(StateReporter, "_fetch_os_info_via_supervisor_api", _kein_http):
+        assert await reporter._fetch_os_board() is None
+
+
+@pytest.mark.asyncio
+async def test_os_board_wird_nach_leerer_antwort_erneut_gefragt():
+    """„Kein Board“ wird nicht gemerkt — liefert der Helfer später eins, kommt es nach."""
+    antworten = [{"board": None}, {"board": "ova"}]
+    reporter = _reporter_mit_hassio(
+        {"is_hassio": lambda _hass: True, "get_os_info": lambda _hass: antworten.pop(0)}
+    )
+
+    assert await reporter._fetch_os_board() is None
+    assert await reporter._fetch_os_board() == "ova"
+
+
+class _OsInfoResponse(_FakeResponse):
+    def __init__(self, status: int, body: Any = None):
+        super().__init__(status)
+        self._body = body
+
+    async def json(self):
+        return self._body
+
+
+class _OsInfoSession(FakeSession):
+    """Zeichnet den direkten `/os/info`-Abruf auf; `antwort` darf eine Exception sein."""
+
+    def __init__(self, antwort: Any):
+        super().__init__()
+        self._antwort = antwort
+        self.gets: list[dict] = []
+
+    def get(self, url, headers=None, timeout=None):
+        self.gets.append({"url": url, "headers": headers})
+        if isinstance(self._antwort, Exception):
+            raise self._antwort
+        return self._antwort
+
+
+def _reporter_mit_session(session: FakeSession) -> StateReporter:
+    return StateReporter(
+        FakeHass(), "e1", session, "https://api.ha-fleet-manager.com", "key"
+    )
+
+
+@pytest.mark.asyncio
+async def test_os_info_abruf_mit_token(monkeypatch):
+    """Der direkte Abruf trifft /os/info und weist sich mit dem Supervisor-Token aus."""
+    monkeypatch.setenv("SUPERVISOR_TOKEN", "t")
+    body = {"result": "ok", "data": {"board": "rpi4-64"}}
+    session = _OsInfoSession(_OsInfoResponse(200, body))
+
+    assert await _reporter_mit_session(session)._fetch_os_info_via_supervisor_api() == body
+    assert session.gets == [
+        {"url": "http://supervisor/os/info", "headers": {"Authorization": "Bearer t"}}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "antwort",
+    [
+        _OsInfoResponse(500, {"data": {"board": "ova"}}),
+        _OsInfoResponse(200, ["kein", "dict"]),
+        asyncio.TimeoutError(),
+        aiohttp.ClientError("weg"),
+    ],
+    ids=["status_500", "kein_dict", "timeout", "client_error"],
+)
+async def test_os_info_abruf_fehler_ist_none(monkeypatch, antwort):
+    """Fehlerstatus, unerwarteter Body, Timeout und Netzwerkfehler → None statt Abbruch."""
+    monkeypatch.setenv("SUPERVISOR_TOKEN", "t")
+    session = _OsInfoSession(antwort)
+
+    assert await _reporter_mit_session(session)._fetch_os_info_via_supervisor_api() is None
+    assert len(session.gets) == 1
+
+
+@pytest.mark.asyncio
+async def test_os_info_abruf_ohne_token_fragt_nicht(monkeypatch):
+    """Ohne SUPERVISOR_TOKEN gibt es keinen Supervisor, den man fragen könnte."""
+    monkeypatch.delenv("SUPERVISOR_TOKEN", raising=False)
+    session = _OsInfoSession(_OsInfoResponse(200, {"data": {"board": "ova"}}))
+
+    assert await _reporter_mit_session(session)._fetch_os_info_via_supervisor_api() is None
+    assert session.gets == []
+
+
+@pytest.mark.asyncio
+async def test_os_board_fallback_auf_supervisor_api():
+    """Liefert der Helfer nichts, greift der direkte Aufruf von /os/info (mit data-Hülle)."""
+    reporter = _reporter_mit_hassio(
+        {"is_hassio": lambda _hass: True, "get_os_info": lambda _hass: None}
+    )
+
+    async def _api(self):
+        return {"result": "ok", "data": {"board": "rpi4-64"}}
+
+    with patch.object(StateReporter, "_fetch_os_info_via_supervisor_api", _api):
+        assert await reporter._fetch_os_board() == "rpi4-64"
+
+
+@pytest.mark.asyncio
+async def test_os_board_fehlerantwort_ist_none():
+    """Fehler im Helfer und Fehlerantwort der API → None, kein Abbruch."""
+
+    def _kaputt(_hass):
+        raise RuntimeError("Supervisor weg")
+
+    reporter = _reporter_mit_hassio({"is_hassio": lambda _hass: True, "get_os_info": _kaputt})
+
+    async def _api(self):
+        return None
+
+    with patch.object(StateReporter, "_fetch_os_info_via_supervisor_api", _api):
+        assert await reporter._fetch_os_board() is None
+
+
+@pytest.mark.asyncio
+async def test_os_board_wird_gecacht():
+    """Ein einmal gefundenes Board wird nicht erneut abgefragt."""
+    aufrufe = []
+
+    def _os_info(_hass):
+        aufrufe.append(1)
+        return {"board": "ova"}
+
+    reporter = _reporter_mit_hassio({"is_hassio": lambda _hass: True, "get_os_info": _os_info})
+    assert await reporter._fetch_os_board() == "ova"
+    assert await reporter._fetch_os_board() == "ova"
+    assert len(aufrufe) == 1
+
+
+@pytest.mark.asyncio
+async def test_payload_enthaelt_os_board():
+    """Der State-Push trägt os_board; ohne Board steht dort None."""
+    session = FakeSession(response_status=200)
+    reporter = StateReporter(
+        FakeHass(), "e1", session, "https://api.ha-fleet-manager.com", "key"
+    )
+
+    async def _board(self):
+        return "green"
+
+    with patch.object(reporter, "_fetch_supervisor_info", return_value=(None, None, None)), \
+            patch.object(StateReporter, "_fetch_os_board", _board):
+        await reporter._push_once()
+    assert session.calls[0]["json"]["os_board"] == "green"
+
+    session2 = FakeSession(response_status=200)
+    reporter2 = StateReporter(
+        FakeHass(), "e1", session2, "https://api.ha-fleet-manager.com", "key"
+    )
+    with patch.object(reporter2, "_fetch_supervisor_info", return_value=(None, None, None)):
+        await reporter2._push_once()
+    assert "os_board" in session2.calls[0]["json"]
+    assert session2.calls[0]["json"]["os_board"] is None

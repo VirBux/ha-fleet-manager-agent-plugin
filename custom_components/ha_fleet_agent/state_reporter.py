@@ -114,6 +114,8 @@ class StateReporter:
         # Hardware wechselt zur Laufzeit nicht.
         self._virtualization: str | None = None
         self._virtualization_checked = False
+        # HAOS-Board (#306): gecacht, sobald einmal gefunden — wechselt nicht zur Laufzeit.
+        self._os_board: str | None = None
         # Systemgesundheit je Bestandteil (#147). Haengt bewusst am Reporter und
         # nicht an einer eigenen Config-Entry-Komponente: die Ergebnisse reisen im
         # bestehenden 60-s-Payload mit, also teilen sich beide auch den Lebenszyklus.
@@ -291,6 +293,10 @@ class StateReporter:
         payload["temperature_status"] = await self._resolve_temperature_status(temperature)
 
         payload["ip"] = self._safe(lambda: self._resolve_ip(host_info))
+        # os_board (#306): Board der HAOS-Installation (z. B. generic-x86-64, ova,
+        # rpi4-64). Das Backend bietet damit nur OS-Versionen an, für die es eine
+        # Update-Datei gibt. Ohne Supervisor/HAOS bleibt das Feld None.
+        payload["os_board"] = await self._safe_async(self._fetch_os_board)
         payload["addons"] = self._safe(
             lambda: self._list_addons(supervisor_info)
         ) or []
@@ -991,6 +997,76 @@ class StateReporter:
             return None
         except aiohttp.ClientError as err:
             _LOGGER.debug("Supervisor /core/stats Netzwerkfehler: %s", err)
+            return None
+
+    async def _fetch_os_board(self) -> str | None:
+        """Board der HAOS-Installation aus der Supervisor-API `/os/info` (#306).
+
+        Reihenfolge: zuerst `hassio.get_os_info(hass)` (von HA gecachte Antwort von
+        `/os/info`, kein eigener Request), sonst direkt `GET http://supervisor/os/info`.
+        Antwortet der Helfer ohne Board (Supervised ohne HAOS), gilt das — der direkte
+        Aufruf brächte dieselbe Antwort und liefe sonst bei jedem Push.
+        Das Board ändert sich zur Laufzeit nicht — einmal gefunden, wird es gecacht.
+        Ohne HAOS, ohne Token oder bei Fehlern: None, ohne den Push zu blockieren.
+        """
+        if self._os_board:
+            return self._os_board
+
+        is_hassio_fn = self._resolve_hassio_fn("is_hassio")
+        if is_hassio_fn is None:
+            return None
+        try:
+            if not is_hassio_fn(self._hass):
+                return None
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("is_hassio()-Aufruf fehlgeschlagen", exc_info=True)
+            return None
+
+        os_info: Any = None
+        get_os_info = self._resolve_hassio_fn("get_os_info")
+        if get_os_info is not None:
+            try:
+                os_info = get_os_info(self._hass)
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("get_os_info fehlgeschlagen", exc_info=True)
+        if not os_info:
+            os_info = await self._fetch_os_info_via_supervisor_api()
+
+        board = self._board_from(os_info)
+        if board:
+            self._os_board = board
+        return board
+
+    @staticmethod
+    def _board_from(os_info: Any) -> str | None:
+        """Liest `board` aus einer `/os/info`-Antwort (mit oder ohne `data`-Hülle)."""
+        if not isinstance(os_info, dict):
+            return None
+        if isinstance(os_info.get("data"), dict):
+            os_info = os_info["data"]
+        board = os_info.get("board")
+        if isinstance(board, str) and board.strip():
+            return board.strip()
+        return None
+
+    async def _fetch_os_info_via_supervisor_api(self) -> dict | None:
+        """Holt `/os/info` direkt vom Supervisor — Fallback, falls der HA-Helfer fehlt."""
+        token = os.environ.get("SUPERVISOR_TOKEN")
+        if not token:
+            return None
+        try:
+            async with self._session.get(
+                "http://supervisor/os/info",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp:
+                if resp.status != 200:
+                    _LOGGER.debug("Supervisor /os/info HTTP %d", resp.status)
+                    return None
+                body = await resp.json()
+                return body if isinstance(body, dict) else None
+        except (asyncio.TimeoutError, aiohttp.ClientError) as err:
+            _LOGGER.debug("Supervisor /os/info nicht erreichbar: %s", err)
             return None
 
     async def _fetch_supervisor_info(
